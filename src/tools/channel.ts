@@ -5,7 +5,7 @@ import { getAccessToken } from "../api.js";
 
 // ========== 常量 ==========
 
-const API_BASE = "https://api.sgroup.qq.com";
+const API_BASE = "https://dev.api.sgroup.qq.com";
 
 const DEFAULT_TIMEOUT_MS = 30000;
 

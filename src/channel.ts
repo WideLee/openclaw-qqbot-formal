@@ -14,6 +14,7 @@ import { qqbotOnboardingAdapter } from "./onboarding.js";
 import { getQQBotRuntime } from "./runtime.js";
 import { saveCredentialBackup, loadCredentialBackup } from "./credential-backup.js";
 import { initApiConfig } from "./api.js";
+import { createQQBotConversationBindingManager } from "./conversation-bindings.js";
 
 /** QQ Bot 单条消息文本长度上限 */
 export const TEXT_CHUNK_LIMIT = 5000;
@@ -48,6 +49,14 @@ export const qqbotPlugin: ChannelPlugin<ResolvedQQBotAccount> = {
      * 框架会收集流式响应，然后通过 deliver 回调发送
      */
     blockStreaming: true,
+  },
+  conversationBindings: {
+    supportsCurrentConversationBinding: true,
+    createManager: ({ cfg, accountId }) =>
+      createQQBotConversationBindingManager({
+        cfg,
+        accountId: accountId ?? undefined,
+      }),
   },
   reload: { configPrefixes: ["channels.qqbot"] },
 
@@ -261,6 +270,23 @@ export const qqbotPlugin: ChannelPlugin<ResolvedQQBotAccount> = {
     chunker: (text, limit) => getQQBotRuntime().channel.text.chunkMarkdownText(text, limit),
     chunkerMode: "markdown",
     textChunkLimit: 5000,
+    /**
+     * 抑制框架 Forwarder 发出的审批英文通知
+     * approval-handler 已通过独立 WS 连接自行发送带按钮的审批消息
+     */
+    shouldSuppressLocalPayloadPrompt: ({ payload }: any) => {
+      const text: string = payload?.text ?? "";
+      const isApprovalNotice =
+        /Plugin approval required/i.test(text) ||
+        /Plugin approval (allowed|denied|expired)/i.test(text) ||
+        /Exec approval required/i.test(text) ||
+        /Exec approval (allowed|denied|expired)/i.test(text);
+      if (isApprovalNotice) {
+        console.log(`[qqbot:channel] shouldSuppressLocalPayloadPrompt: suppressing approval notice`);
+        return true;
+      }
+      return false;
+    },
     sendText: async ({ to, text, accountId, replyToId, cfg }) => {
       console.log(`[qqbot:channel] sendText called — accountId=${accountId}, to=${to}, replyToId=${replyToId}, text.length=${text?.length ?? 0}`);
       console.log(`[qqbot:channel] sendText text preview: ${text?.slice(0, 100)}${(text?.length ?? 0) > 100 ? "..." : ""}`);
@@ -331,30 +357,40 @@ export const qqbotPlugin: ChannelPlugin<ResolvedQQBotAccount> = {
       log?.info(`[qqbot:${account.accountId}] Starting gateway — appId=${account.appId}, enabled=${account.enabled}, name=${account.name ?? "unnamed"}`);
       console.log(`[qqbot:channel] startAccount: accountId=${account.accountId}, appId=${account.appId}, secretSource=${account.secretSource}`);
 
-      await startGateway({
-        account,
-        abortSignal,
+      // 初始化对话绑定管理器
+      const conversationBindings = createQQBotConversationBindingManager({
         cfg,
-        log,
-        onReady: () => {
-          log?.info(`[qqbot:${account.accountId}] Gateway ready`);
-          // 启动成功，保存凭证快照供后续恢复使用
-          saveCredentialBackup(account.accountId, account.appId, account.clientSecret);
-          ctx.setStatus({
-            ...ctx.getStatus(),
-            running: true,
-            connected: true,
-            lastConnectedAt: Date.now(),
-          });
-        },
-        onError: (error) => {
-          log?.error(`[qqbot:${account.accountId}] Gateway error: ${error.message}`);
-          ctx.setStatus({
-            ...ctx.getStatus(),
-            lastError: error.message,
-          });
-        },
+        accountId: ctx.accountId,
       });
+
+      try {
+        await startGateway({
+          account,
+          abortSignal,
+          cfg,
+          log,
+          onReady: () => {
+            log?.info(`[qqbot:${account.accountId}] Gateway ready`);
+            // 启动成功，保存凭证快照供后续恢复使用
+            saveCredentialBackup(account.accountId, account.appId, account.clientSecret);
+            ctx.setStatus({
+              ...ctx.getStatus(),
+              running: true,
+              connected: true,
+              lastConnectedAt: Date.now(),
+            });
+          },
+          onError: (error) => {
+            log?.error(`[qqbot:${account.accountId}] Gateway error: ${error.message}`);
+            ctx.setStatus({
+              ...ctx.getStatus(),
+              lastError: error.message,
+            });
+          },
+        });
+      } finally {
+        conversationBindings.stop();
+      }
     },
     // 新增：登出账户（清除配置中的凭证）
     logoutAccount: async ({ accountId, cfg }) => {
@@ -431,6 +467,27 @@ export const qqbotPlugin: ChannelPlugin<ResolvedQQBotAccount> = {
       lastInboundAt: runtime?.lastInboundAt ?? null,
       lastOutboundAt: runtime?.lastOutboundAt ?? null,
     }),
+  },
+  // QQBot approval-handler 通过独立 WS 连接自行处理 exec + plugin 审批消息投递（带 Inline Keyboard），
+  // 完全屏蔽框架 Forwarder 的纯文本通知。
+  approvals: {
+    delivery: {
+      // 始终抑制框架 Forwarder 的所有转发，QQBot approval-handler 自行投递
+      shouldSuppressForwardingFallback: (...args: any[]) => {
+        console.log("[QQBot] shouldSuppressForwardingFallback called", JSON.stringify(args?.[0]?.target ?? null));
+        return true;
+      },
+    },
+    render: {
+      exec: {
+        buildPendingPayload: () => null,
+        buildResolvedPayload: () => null,
+      },
+      plugin: {
+        buildPendingPayload: () => null,
+        buildResolvedPayload: () => null,
+      },
+    },
   },
 };
 

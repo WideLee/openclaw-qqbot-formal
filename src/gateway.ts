@@ -8,6 +8,7 @@ import { recordKnownUser, flushKnownUsers } from "./known-users.js";
 import { getQQBotRuntime } from "./runtime.js";
 import { isGroupAllowed, resolveGroupName, resolveGroupPrompt, resolveHistoryLimit, resolveGroupPolicy, resolveGroupConfig, resolveIgnoreOtherMentions, resolveMentionPatterns } from "./config.js";
 import { qqbotPlugin, stripMentionText, detectWasMentioned } from "./channel.js";
+import { QQBotApprovalHandler, registerApprovalHandler, unregisterApprovalHandler, getApprovalHandler } from "./approval-handler.js";
 import {
   recordPendingHistoryEntry,
   buildPendingHistoryContext,
@@ -31,13 +32,20 @@ import { getQQBotDataDir, runDiagnostics } from "./utils/platform.js";
 import { sendDocument, sendMedia as sendMediaAuto, type MediaTargetContext } from "./outbound.js";
 import { parseFaceTags, parseRefIndices, buildAttachmentSummaries } from "./utils/text-parsing.js";
 import { sendStartupGreetings, type AdminResolverContext } from "./admin-resolver.js";
-import { sendWithTokenRetry, sendErrorToTarget, handleStructuredPayload, type ReplyContext, type MessageTarget } from "./reply-dispatcher.js";
+import { sendWithTokenRetry, sendErrorToTarget, sendTextToTarget, handleStructuredPayload, type ReplyContext, type MessageTarget } from "./reply-dispatcher.js";
 import { TypingKeepAlive, TYPING_INPUT_SECOND } from "./typing-keepalive.js";
 import { parseAndSendMediaTags, sendPlainReply, type DeliverEventContext, type DeliverAccountContext } from "./outbound-deliver.js";
 import { createDeliverDebouncer, type DeliverDebouncer } from "./deliver-debounce.js";
 import { runWithRequestContext } from "./request-context.js";
 import { StreamingController, shouldUseStreaming } from "./streaming.js";
 import { resolveGroupMessageGate } from "./message-gating.js";
+import {
+  getSessionBindingService,
+  isPluginOwnedSessionBindingRecord,
+  resolveConfiguredBindingRoute,
+} from "openclaw/plugin-sdk/conversation-runtime";
+import { deriveLastRoutePolicy, resolveAgentIdFromSessionKey } from "openclaw/plugin-sdk/routing";
+import { dispatchInboundMessageWithBufferedDispatcher } from "openclaw/plugin-sdk/reply-runtime";
 
 // ============ Interaction 处理 ============
 
@@ -173,9 +181,23 @@ async function handleInteractionCreate(params: {
     await acknowledgeInteraction(token, event.id, 0, { claw_cfg: ackClawCfg });
     log?.info(`[qqbot:${account.accountId}] Interaction ACK (type=${INTERACTION_TYPE_CONFIG_UPDATE}) sent: ${event.id}, claw_cfg=${JSON.stringify(ackClawCfg)}`);
   } else {
-    // 其他类型：普通 ACK
+    // 普通按钮交互：先 ACK
     await acknowledgeInteraction(token, event.id);
     log?.debug?.(`[qqbot:${account.accountId}] Interaction ACK sent: ${event.id}`);
+
+    // Inline Keyboard 审批按钮（type=1 Callback）
+    // button_data 格式：approve:<exec/plugin:uuid>:<decision>
+    const buttonData = event.data?.resolved?.button_data ?? "";
+    const m = buttonData.match(/^approve:((exec|plugin):[0-9a-f-]+):(allow-once|allow-always|deny)$/);
+    if (m) {
+      const approvalId = m[1]!;
+      const decision = m[3] as "allow-once" | "allow-always" | "deny";
+      const handler = getApprovalHandler(account.accountId);
+      if (handler) {
+        log?.info(`[qqbot:${account.accountId}] Inline keyboard approval: ${approvalId} → ${decision}`);
+        void handler.resolveApproval(approvalId, decision);
+      }
+    }
   }
 }
 
@@ -512,6 +534,17 @@ export async function startGateway(ctx: GatewayContext): Promise<void> {
     log?.info(`[qqbot:${account.accountId}] Restored session from storage: sessionId=${sessionId}, lastSeq=${lastSeq}`);
   }
 
+  // ============ 审批 Handler ============
+  const approvalHandler = new QQBotApprovalHandler({
+    accountId: account.accountId,
+    appId: account.appId,
+    clientSecret: account.clientSecret,
+    cfg: cfg as any,
+    log,
+  });
+  registerApprovalHandler(account.accountId, approvalHandler);
+  void approvalHandler.start();
+
   // ============ 消息队列（复用 createMessageQueue，内置群消息合并/淘汰策略） ============
   const msgQueue = createMessageQueue({
     accountId: account.accountId,
@@ -521,7 +554,9 @@ export async function startGateway(ctx: GatewayContext): Promise<void> {
 
   // 斜杠指令拦截：在入队前匹配插件级指令，命中则直接回复，不入队
   // 紧急命令列表：这些命令会立即执行，不进入斜杠匹配流程
-  const URGENT_COMMANDS = ["/stop"];
+  // /stop   — 停止当前 agent run，清空队列
+  // /approve — 审批决策，必须在 agent 等待审批时立即执行，否则死锁
+  const URGENT_COMMANDS = ["/stop", "/approve"];
 
   const trySlashCommandOrEnqueue = async (msg: QueuedMessage): Promise<void> => {
     const content = (msg.content ?? "").trim();
@@ -630,6 +665,9 @@ export async function startGateway(ctx: GatewayContext): Promise<void> {
     flushKnownUsers();
     // P1-4: 保存引用索引数据
     flushRefIndex();
+    // 停止审批 handler
+    void approvalHandler.stop();
+    unregisterApprovalHandler(account.accountId);
   });
 
   const cleanup = () => {
@@ -795,7 +833,7 @@ export async function startGateway(ctx: GatewayContext): Promise<void> {
                      : event.type === "group" ? (event.groupOpenid ?? "unknown")
                      : event.senderId;
 
-        const route = pluginRuntime.channel.routing.resolveAgentRoute({
+        let route = pluginRuntime.channel.routing.resolveAgentRoute({
           cfg,
           channel: "qqbot",
           accountId: account.accountId,
@@ -804,6 +842,51 @@ export async function startGateway(ctx: GatewayContext): Promise<void> {
             id: peerId,
           },
         });
+
+        // ============ Conversation Binding 路由覆盖 ============
+        // 如果当前对话已绑定到 ACP/subagent 会话，覆盖默认路由
+        const qqbotConversationId = event.type === "c2c"
+          ? `c2c:${event.senderId}`
+          : event.type === "group"
+          ? `group:${event.groupOpenid ?? peerId}`
+          : event.type === "guild"
+          ? `guild:${event.channelId ?? peerId}`
+          : `dm:${event.senderId}`;
+
+        // 先尝试 configured binding（来自 openclaw.json bindings[]）
+        route = resolveConfiguredBindingRoute({
+          cfg: cfg as any,
+          route,
+          conversation: {
+            channel: "qqbot",
+            accountId: account.accountId,
+            conversationId: qqbotConversationId,
+          },
+        }).route;
+
+        // 再尝试 runtime binding（来自 /acp spawn --bind here）
+        const runtimeBinding = getSessionBindingService().resolveByConversation({
+          channel: "qqbot",
+          accountId: account.accountId,
+          conversationId: qqbotConversationId,
+        });
+        const boundSessionKey = runtimeBinding?.targetSessionKey?.trim();
+        if (runtimeBinding && boundSessionKey && !isPluginOwnedSessionBindingRecord(runtimeBinding)) {
+          getSessionBindingService().touch(runtimeBinding.bindingId);
+          console.log(`[qqbot:gateway] routed via bound conversation ${qqbotConversationId} -> ${boundSessionKey}`);
+          route = {
+            ...route,
+            sessionKey: boundSessionKey,
+            agentId: resolveAgentIdFromSessionKey(boundSessionKey),
+            lastRoutePolicy: deriveLastRoutePolicy({
+              sessionKey: boundSessionKey,
+              mainSessionKey: route.mainSessionKey,
+            }),
+            matchedBy: "binding.channel",
+          };
+        } else if (runtimeBinding && boundSessionKey) {
+          getSessionBindingService().touch(runtimeBinding.bindingId);
+        }
 
         const envelopeOptions = pluginRuntime.channel.reply.resolveEnvelopeFormatOptions(cfg);
 
@@ -1451,6 +1534,49 @@ export async function startGateway(ctx: GatewayContext): Promise<void> {
             streamingController = createStreamingController();
           }
 
+          // ============ ACP Binding 路由分支 ============
+          // 当消息被路由到 ACP/subagent 绑定 session 时，走标准 dispatchInboundMessage 路径
+          // 让 ACP 系统自己管理回包，通过 routeReply → qqbot deliver 回发给用户
+          const isAcpBoundRoute = (route as { matchedBy?: string }).matchedBy === "binding.channel";
+          if (isAcpBoundRoute) {
+            log?.info(`[qqbot:${account.accountId}] ACP bound route detected, using dispatchInboundMessageWithBufferedDispatcher`);
+            const dispatchPromise = dispatchInboundMessageWithBufferedDispatcher({
+              ctx: ctxPayload,
+              cfg: cfg as any,
+              dispatcherOptions: {
+                responsePrefix: messagesConfig.responsePrefix,
+                deliver: async (payload: { text?: string; mediaUrls?: string[]; mediaUrl?: string }) => {
+                  try {
+                    if (payload.text?.trim()) {
+                      await sendTextToTarget(replyCtx, payload.text);
+                    }
+                    const urls = payload.mediaUrls ?? (payload.mediaUrl ? [payload.mediaUrl] : []);
+                    for (const mediaUrl of urls) {
+                      await sendMediaAuto({ to: qualifiedTarget, text: "", mediaUrl, account });
+                    }
+                  } catch (err) {
+                    log?.error(`[qqbot:${account.accountId}] ACP deliver error: ${err}`);
+                  }
+                },
+                onError: (err: unknown) => {
+                  log?.error(`[qqbot:${account.accountId}] ACP dispatch error: ${err}`);
+                },
+              },
+            });
+            try {
+              await Promise.race([dispatchPromise, timeoutPromise]);
+            } catch (err) {
+              if (timeoutId) clearTimeout(timeoutId);
+              if (toolOnlyTimeoutId) clearTimeout(toolOnlyTimeoutId);
+              if (debouncer) { try { await debouncer.flush(); } catch { /* ignore */ } }
+              log?.error(`[qqbot:${account.accountId}] ACP dispatch failed: ${err}`);
+            } finally {
+              if (timeoutId) clearTimeout(timeoutId);
+              if (toolOnlyTimeoutId) clearTimeout(toolOnlyTimeoutId);
+              if (debouncer) { try { await debouncer.flush(); } catch { /* ignore */ } }
+            }
+            return;
+          }
 
           const dispatchPromise = pluginRuntime.channel.reply.dispatchReplyWithBufferedBlockDispatcher({
             ctx: ctxPayload,

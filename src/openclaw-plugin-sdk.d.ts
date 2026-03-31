@@ -585,3 +585,123 @@ declare module "openclaw/plugin-sdk" {
   /** 规范化账户 ID */
   export function normalizeAccountId(accountId: string | undefined | null): string;
 }
+
+declare module "openclaw/plugin-sdk/config-runtime" {
+  export type { OpenClawConfig } from "openclaw/plugin-sdk";
+  export function loadConfig(): import("openclaw/plugin-sdk").OpenClawConfig;
+  export function resolveThreadBindingIdleTimeoutMsForChannel(params: {
+    cfg: unknown;
+    channel: string;
+    accountId: string;
+  }): number;
+  export function resolveThreadBindingMaxAgeMsForChannel(params: {
+    cfg: unknown;
+    channel: string;
+    accountId: string;
+  }): number;
+}
+
+declare module "openclaw/plugin-sdk/conversation-runtime" {
+  export type BindingTargetKind = "session" | "subagent";
+  export interface SessionBindingRecord {
+    bindingId: string;
+    targetSessionKey: string;
+    targetKind: BindingTargetKind;
+    conversation: { channel: string; accountId: string; conversationId: string };
+    status: string;
+    boundAt: number;
+    expiresAt?: number;
+    metadata?: Record<string, unknown>;
+  }
+  export interface SessionBindingAdapter {
+    channel: string;
+    accountId: string;
+    capabilities?: { placements?: string[] };
+    bind?: (input: {
+      conversation: { channel: string; accountId: string; conversationId: string };
+      placement: string;
+      targetKind: BindingTargetKind;
+      targetSessionKey: string;
+      metadata?: Record<string, unknown>;
+    }) => Promise<SessionBindingRecord | null>;
+    listBySession?: (targetSessionKey: string) => SessionBindingRecord[];
+    resolveByConversation?: (ref: { channel: string; accountId: string; conversationId: string }) => SessionBindingRecord | null;
+    touch?: (bindingId: string, at?: number) => void;
+    unbind?: (input: { bindingId: string; targetSessionKey?: string }) => Promise<SessionBindingRecord[]>;
+  }
+  export function registerSessionBindingAdapter(adapter: SessionBindingAdapter): void;
+  export function unregisterSessionBindingAdapter(params: {
+    channel: string;
+    accountId: string;
+    adapter: SessionBindingAdapter;
+  }): void;
+  export function getSessionBindingService(): {
+    resolveByConversation(ref: { channel: string; accountId: string; conversationId: string }): SessionBindingRecord | null;
+    touch(bindingId: string, at?: number): void;
+    getCapabilities(params: { channel: string; accountId: string }): {
+      adapterAvailable: boolean;
+      bindSupported: boolean;
+      unbindSupported: boolean;
+      placements: string[];
+    };
+  };
+  export function isPluginOwnedSessionBindingRecord(record: SessionBindingRecord): boolean;
+  export function resolveConfiguredBindingRoute(params: {
+    cfg: unknown;
+    route: unknown;
+    conversation: { channel: string; accountId: string; conversationId: string };
+  }): { route: unknown };
+  export function resolveThreadBindingConversationIdFromBindingId(params: {
+    accountId: string;
+    bindingId: string;
+  }): string | undefined;
+  export function resolveThreadBindingIdleTimeoutMsForChannel(params: {
+    cfg: unknown;
+    channel: string;
+    accountId: string;
+  }): number;
+  export function resolveThreadBindingMaxAgeMsForChannel(params: {
+    cfg: unknown;
+    channel: string;
+    accountId: string;
+  }): number;
+  export const __testing: {
+    resetSessionBindingAdaptersForTests(): void;
+  };
+}
+
+declare module "openclaw/plugin-sdk/routing" {
+  export function normalizeAccountId(accountId: string | undefined | null): string;
+  export function resolveAgentIdFromSessionKey(sessionKey: string): string;
+  export function deriveLastRoutePolicy(params: {
+    sessionKey: string;
+    mainSessionKey: string;
+  }): unknown;
+  export function resolveAgentRoute(params: {
+    cfg: unknown;
+    channel: string;
+    accountId: string;
+    peer: { kind: string; id: string };
+  }): {
+    sessionKey: string;
+    agentId: string;
+    accountId: string;
+    mainSessionKey: string;
+    lastRoutePolicy: unknown;
+    matchedBy?: string;
+  };
+}
+
+declare module "openclaw/plugin-sdk/reply-runtime" {
+  export function dispatchInboundMessageWithBufferedDispatcher(params: {
+    ctx: unknown;
+    cfg: unknown;
+    dispatcherOptions: {
+      responsePrefix?: string;
+      deliver: (payload: { text?: string; mediaUrls?: string[]; mediaUrl?: string }) => Promise<void>;
+      onError?: (err: unknown) => void;
+      [key: string]: unknown;
+    };
+    replyOptions?: Record<string, unknown>;
+  }): Promise<{ queuedFinal: boolean; counts?: unknown }>;
+}

@@ -605,7 +605,9 @@ function buildMessageBody(
   content: string,
   msgId: string | undefined,
   msgSeq: number,
-  messageReference?: string
+  messageReference?: string,
+  promptKeyboard?: import("./types.js").PromptKeyboard,
+  inlineKeyboard?: import("./types.js").InlineKeyboard
 ): Record<string, unknown> {
   const body: Record<string, unknown> = currentMarkdownSupport
     ? {
@@ -625,6 +627,14 @@ function buildMessageBody(
   if (messageReference && !currentMarkdownSupport) {
     body.message_reference = { message_id: messageReference };
   }
+  // Prompt Keyboard（推荐回复）：字段名 prompt_keyboard，结构 { keyboard: { content: { rows } } }
+  if (promptKeyboard) {
+    body.prompt_keyboard = promptKeyboard;
+  }
+  // Inline Keyboard（内嵌按钮，需审核）：字段名 keyboard，结构 { content: { rows } }
+  if (inlineKeyboard) {
+    body.keyboard = inlineKeyboard;
+  }
   return body;
 }
 
@@ -637,6 +647,19 @@ export async function sendC2CMessage(
 ): Promise<MessageResponse> {
   const msgSeq = msgId ? getNextMsgSeq(msgId) : 1;
   const body = buildMessageBody(content, msgId, msgSeq, messageReference);
+  return sendAndNotify(accessToken, "POST", `/v2/users/${openid}/messages`, body, { text: content });
+}
+
+/** 发送带 Prompt Keyboard 的 C2C 消息（推荐回复按钮） */
+export async function sendC2CMessageWithKeyboard(
+  accessToken: string,
+  openid: string,
+  content: string,
+  promptKeyboard: import("./types.js").PromptKeyboard,
+  msgId?: string,
+): Promise<MessageResponse> {
+  const msgSeq = msgId ? getNextMsgSeq(msgId) : 1;
+  const body = buildMessageBody(content, msgId, msgSeq, undefined, promptKeyboard);
   return sendAndNotify(accessToken, "POST", `/v2/users/${openid}/messages`, body, { text: content });
 }
 
@@ -698,6 +721,45 @@ export async function sendGroupMessage(
 ): Promise<MessageResponse> {
   const msgSeq = msgId ? getNextMsgSeq(msgId) : 1;
   const body = buildMessageBody(content, msgId, msgSeq, messageReference);
+  return sendAndNotify(accessToken, "POST", `/v2/groups/${groupOpenid}/messages`, body, { text: content });
+}
+
+/** 发送带 Prompt Keyboard 的 Group 消息（推荐回复按钮） */
+export async function sendGroupMessageWithKeyboard(
+  accessToken: string,
+  groupOpenid: string,
+  content: string,
+  promptKeyboard: import("./types.js").PromptKeyboard,
+  msgId?: string,
+): Promise<MessageResponse> {
+  const msgSeq = msgId ? getNextMsgSeq(msgId) : 1;
+  const body = buildMessageBody(content, msgId, msgSeq, undefined, promptKeyboard);
+  return sendAndNotify(accessToken, "POST", `/v2/groups/${groupOpenid}/messages`, body, { text: content });
+}
+
+/** 发送带 Inline Keyboard 的 C2C 消息（回调型按钮，触发 INTERACTION_CREATE） */
+export async function sendC2CMessageWithInlineKeyboard(
+  accessToken: string,
+  openid: string,
+  content: string,
+  inlineKeyboard: import("./types.js").InlineKeyboard,
+  msgId?: string,
+): Promise<MessageResponse> {
+  const msgSeq = msgId ? getNextMsgSeq(msgId) : 1;
+  const body = buildMessageBody(content, msgId, msgSeq, undefined, undefined, inlineKeyboard);
+  return sendAndNotify(accessToken, "POST", `/v2/users/${openid}/messages`, body, { text: content });
+}
+
+/** 发送带 Inline Keyboard 的 Group 消息（回调型按钮，触发 INTERACTION_CREATE） */
+export async function sendGroupMessageWithInlineKeyboard(
+  accessToken: string,
+  groupOpenid: string,
+  content: string,
+  inlineKeyboard: import("./types.js").InlineKeyboard,
+  msgId?: string,
+): Promise<MessageResponse> {
+  const msgSeq = msgId ? getNextMsgSeq(msgId) : 1;
+  const body = buildMessageBody(content, msgId, msgSeq, undefined, undefined, inlineKeyboard);
   return sendAndNotify(accessToken, "POST", `/v2/groups/${groupOpenid}/messages`, body, { text: content });
 }
 

@@ -114,14 +114,35 @@ export interface QQBotAccountConfig {
    */
   deliverDebounce?: DeliverDebounceConfig;
   /**
+   * 工具调用审批守卫（Tool Guard）
+   * 启用后，除白名单工具外，所有工具调用都需要人工审批
+   */
+  toolGuard?: ToolGuardConfig;
+  /**
    * 是否启用流式消息（默认 false）
    * 启用后，AI 的回复会以流式形式逐步显示在 QQ 聊天中，
    * 用户可以看到文字逐字出现的打字机效果。
-   * 设置为 true 可开启流式消息。
-   * 
+   *
    * 注意：仅 C2C（私聊）支持流式消息 API。
    */
   streaming?: boolean;
+}
+
+/**
+ * 工具调用审批守卫配置
+ */
+export interface ToolGuardConfig {
+  /**
+   * 是否启用（默认 false）
+   * 启用后除 allowList 外所有工具调用都走审批流
+   */
+  enabled?: boolean;
+  /**
+   * 无需审批的工具白名单（工具名精确匹配）
+   * 默认: ["read_file", "list_dir", "search_file", "search_content",
+   *        "codebase_search", "web_search", "read_lints"]
+   */
+  allowList?: string[];
 }
 
 /**
@@ -309,6 +330,93 @@ export interface InteractionEvent {
       mention_patterns?: string;
     };
   };
+}
+
+// ---- Keyboard 类型 ----
+
+/**
+ * 按钮 Action 类型
+ * 0=跳转链接  1=回调型(INTERACTION_CREATE)  2=指令型(直接发文本)  3=mqqapi
+ */
+export type KeyboardActionType = 0 | 1 | 2 | 3;
+
+/** 按钮权限 */
+export interface KeyboardPermission {
+  /** 0=全体  1=管理员  2=按钮指定  3=身份组 */
+  type: 0 | 1 | 2 | 3;
+  specify_role_ids?: string[];
+  specify_user_ids?: string[];
+}
+
+/** 二次确认弹窗 */
+export interface KeyboardModal {
+  content: string;
+  confirm_text?: string;
+  cancel_text?: string;
+}
+
+/** 按钮 Action */
+export interface KeyboardAction {
+  type: KeyboardActionType;
+  data?: string;
+  /** true = 点击后直接发出（Enter）*/
+  enter?: boolean;
+  /** 仅指令型（type=2）：是否把指令发到输入框（reply=true）还是静默发出 */
+  reply?: boolean;
+  permission?: KeyboardPermission;
+  click_limit?: number;
+  unsupport_tips?: string;
+  modal?: KeyboardModal;
+}
+
+/** 按钮渲染数据 */
+export interface KeyboardRenderData {
+  label: string;
+  visited_label?: string;
+  /** 0=灰色线框  1=蓝色线框  2=推荐回复专用  3=红色字体  4=蓝色背景 */
+  style?: 0 | 1 | 2 | 3 | 4;
+}
+
+/** 单个按钮 */
+export interface KeyboardButton {
+  id: string;
+  render_data?: KeyboardRenderData;
+  action?: KeyboardAction;
+  group_id?: string;
+}
+
+/** 一行按钮 */
+export interface KeyboardRow {
+  buttons: KeyboardButton[];
+}
+
+/** CustomKeyboard（自定义按钮内容） */
+export interface CustomKeyboard {
+  rows: KeyboardRow[];
+}
+
+/** MessageKeyboard（keyboard / prompt_keyboard.keyboard 共用） */
+export interface MessageKeyboard {
+  /** 模板 ID（与 content 二选一） */
+  id?: string;
+  /** 自定义内容 */
+  content?: CustomKeyboard;
+}
+
+/**
+ * Inline Keyboard（消息内嵌按钮，需平台审核）
+ * 发送字段：keyboard
+ * JSON: { "keyboard": { "id": "...", "content": { "rows": [...] } } }
+ */
+export type InlineKeyboard = MessageKeyboard;
+
+/**
+ * Prompt Keyboard（推荐回复，无需审核）
+ * 发送字段：prompt_keyboard
+ * JSON: { "prompt_keyboard": { "keyboard": { "content": { "rows": [...] } } } }
+ */
+export interface PromptKeyboard {
+  keyboard: MessageKeyboard;
 }
 
 /**
